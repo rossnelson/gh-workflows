@@ -1,0 +1,523 @@
+name: Deploy Preview Environment
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: 'Application name (used in namespace and URL)'
+        required: true
+        type: string
+      pr-number:
+        description: 'Pull request number'
+        required: true
+        type: string
+      sha:
+        description: 'Git SHA to checkout for preview.yaml (defaults to PR head)'
+        required: false
+        type: string
+        default: ''
+      port:
+        description: 'Application port (override preview.yaml)'
+        required: false
+        type: number
+        default: 0
+      needs-database:
+        description: 'Override: whether the app needs a PostgreSQL database'
+        required: false
+        type: boolean
+        default: false
+      migration-command:
+        description: 'Override: migration command as JSON array'
+        required: false
+        type: string
+        default: ''
+      env-vars:
+        description: 'Override: additional env vars as KEY=VALUE pairs, one per line'
+        required: false
+        type: string
+        default: ''
+      op-env:
+        description: 'Override: 1Password secret refs as KEY=op://vault/item/field, one per line'
+        required: false
+        type: string
+        default: ''
+      health-path:
+        description: 'Override: health check path'
+        required: false
+        type: string
+        default: ''
+      max-previews:
+        description: 'Maximum concurrent preview environments'
+        required: false
+        type: number
+        default: 3
+    secrets:
+      KUBE_CONFIG:
+        required: true
+      REGISTRY_USERNAME:
+        required: true
+      REGISTRY_PASSWORD:
+        required: true
+      POSTGRES_PASSWORD:
+        required: false
+      OP_SERVICE_ACCOUNT_TOKEN:
+        required: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      NAMESPACE: "preview-${{ inputs.app-name }}-pr${{ inputs.pr-number }}"
+      HOST: "${{ inputs.app-name }}-pr${{ inputs.pr-number }}.loomis.io"
+      IMAGE: "registry.loomis.io/preview/${{ inputs.app-name }}:pr-${{ inputs.pr-number }}"
+    steps:
+      - name: Checkout calling repo for preview.yaml
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || '' }}
+
+      - name: Load preview config
+        id: config
+        run: |
+          sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          sudo chmod +x /usr/local/bin/yq
+
+          if [ -f "preview.yaml" ]; then
+            echo "Found preview.yaml, loading config..."
+            echo "port=$(yq '.port // ""' preview.yaml)" >> $GITHUB_OUTPUT
+            echo "health_path=$(yq '.healthPath // ""' preview.yaml)" >> $GITHUB_OUTPUT
+            echo "database=$(yq '.database // false' preview.yaml)" >> $GITHUB_OUTPUT
+
+            MIGRATION=$(yq '.migration // ""' preview.yaml -o json)
+            if [ "$MIGRATION" != "\"\"" ] && [ "$MIGRATION" != "null" ]; then
+              echo "migration=$MIGRATION" >> $GITHUB_OUTPUT
+            else
+              echo "migration=" >> $GITHUB_OUTPUT
+            fi
+
+            OP_ENV=""
+            while IFS= read -r line; do
+              if [ -n "$line" ] && [ "$line" != "null" ]; then
+                KEY=$(echo "$line" | cut -d: -f1 | xargs)
+                VAL=$(echo "$line" | cut -d: -f2- | xargs)
+                if [ -n "$KEY" ] && [ -n "$VAL" ]; then
+                  OP_ENV="${OP_ENV}${KEY}=${VAL}"$'\n'
+                fi
+              fi
+            done < <(yq '.secrets // {} | to_entries | .[] | .key + ": " + .value' preview.yaml 2>/dev/null)
+            echo "op_env<<OPEOF" >> $GITHUB_OUTPUT
+            echo "$OP_ENV" >> $GITHUB_OUTPUT
+            echo "OPEOF" >> $GITHUB_OUTPUT
+
+            ENV_VARS=""
+            while IFS= read -r line; do
+              if [ -n "$line" ] && [ "$line" != "null" ]; then
+                KEY=$(echo "$line" | cut -d: -f1 | xargs)
+                VAL=$(echo "$line" | cut -d: -f2- | xargs)
+                if [ -n "$KEY" ] && [ -n "$VAL" ]; then
+                  ENV_VARS="${ENV_VARS}${KEY}=${VAL}"$'\n'
+                fi
+              fi
+            done < <(yq '.env // {} | to_entries | .[] | .key + ": " + .value' preview.yaml 2>/dev/null)
+            echo "env_vars<<ENVEOF" >> $GITHUB_OUTPUT
+            echo "$ENV_VARS" >> $GITHUB_OUTPUT
+            echo "ENVEOF" >> $GITHUB_OUTPUT
+
+            echo "has_config=true" >> $GITHUB_OUTPUT
+          else
+            echo "No preview.yaml found, using workflow inputs only"
+            echo "has_config=false" >> $GITHUB_OUTPUT
+            echo "port=" >> $GITHUB_OUTPUT
+            echo "health_path=" >> $GITHUB_OUTPUT
+            echo "database=false" >> $GITHUB_OUTPUT
+            echo "migration=" >> $GITHUB_OUTPUT
+            echo "op_env=" >> $GITHUB_OUTPUT
+            echo "env_vars=" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Resolve effective config
+        id: effective
+        run: |
+          if [ "${{ inputs.port }}" != "0" ]; then
+            echo "port=${{ inputs.port }}" >> $GITHUB_OUTPUT
+          elif [ -n "${{ steps.config.outputs.port }}" ]; then
+            echo "port=${{ steps.config.outputs.port }}" >> $GITHUB_OUTPUT
+          else
+            echo "port=3000" >> $GITHUB_OUTPUT
+          fi
+
+          if [ -n "${{ inputs.health-path }}" ]; then
+            echo "health_path=${{ inputs.health-path }}" >> $GITHUB_OUTPUT
+          elif [ -n "${{ steps.config.outputs.health_path }}" ]; then
+            echo "health_path=${{ steps.config.outputs.health_path }}" >> $GITHUB_OUTPUT
+          else
+            echo "health_path=/" >> $GITHUB_OUTPUT
+          fi
+
+          if [ "${{ inputs.needs-database }}" = "true" ] || [ "${{ steps.config.outputs.database }}" = "true" ]; then
+            echo "needs_database=true" >> $GITHUB_OUTPUT
+          else
+            echo "needs_database=false" >> $GITHUB_OUTPUT
+          fi
+
+          if [ -n "${{ inputs.migration-command }}" ]; then
+            echo "migration=${{ inputs.migration-command }}" >> $GITHUB_OUTPUT
+          elif [ -n "${{ steps.config.outputs.migration }}" ]; then
+            echo "migration=${{ steps.config.outputs.migration }}" >> $GITHUB_OUTPUT
+          else
+            echo "migration=" >> $GITHUB_OUTPUT
+          fi
+
+          OP_MERGED="${{ inputs.op-env }}"
+          CONFIG_OP="${{ steps.config.outputs.op_env }}"
+          if [ -n "$CONFIG_OP" ]; then
+            OP_MERGED="${OP_MERGED}"$'\n'"${CONFIG_OP}"
+          fi
+          echo "op_env<<OPEOF" >> $GITHUB_OUTPUT
+          echo "$OP_MERGED" >> $GITHUB_OUTPUT
+          echo "OPEOF" >> $GITHUB_OUTPUT
+
+          ENV_MERGED="${{ inputs.env-vars }}"
+          CONFIG_ENV="${{ steps.config.outputs.env_vars }}"
+          if [ -n "$CONFIG_ENV" ]; then
+            ENV_MERGED="${ENV_MERGED}"$'\n'"${CONFIG_ENV}"
+          fi
+          echo "env_vars<<ENVEOF" >> $GITHUB_OUTPUT
+          echo "$ENV_MERGED" >> $GITHUB_OUTPUT
+          echo "ENVEOF" >> $GITHUB_OUTPUT
+
+      - name: Configure kubectl
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+          kubectl config use-context loomis
+
+      - name: Check preview capacity
+        run: |
+          CURRENT_PREVIEWS=$(kubectl get namespaces -l loomis.io/preview=true --no-headers 2>/dev/null | wc -l)
+          EXISTING=$(kubectl get namespace $NAMESPACE --no-headers 2>/dev/null | wc -l)
+          EFFECTIVE_COUNT=$((CURRENT_PREVIEWS - EXISTING))
+          if [ "$EFFECTIVE_COUNT" -ge "${{ inputs.max-previews }}" ]; then
+            echo "ERROR: Maximum preview environments (${{ inputs.max-previews }}) reached."
+            echo "Current previews: $CURRENT_PREVIEWS"
+            kubectl get namespaces -l loomis.io/preview=true
+            exit 1
+          fi
+          echo "Preview capacity OK ($EFFECTIVE_COUNT/${{ inputs.max-previews }})"
+
+      - name: Create preview namespace
+        run: |
+          cat <<EOF | kubectl apply -f -
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: $NAMESPACE
+            labels:
+              loomis.io/preview: "true"
+              loomis.io/app: "${{ inputs.app-name }}"
+              loomis.io/pr-number: "${{ inputs.pr-number }}"
+          EOF
+
+      - name: Create registry credentials
+        run: |
+          kubectl create secret docker-registry regcred \
+            --docker-server=registry.loomis.io \
+            --docker-username="${{ secrets.REGISTRY_USERNAME }}" \
+            --docker-password="${{ secrets.REGISTRY_PASSWORD }}" \
+            --namespace=$NAMESPACE \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Create BasicAuth protection
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq apache2-utils > /dev/null
+          HTPASSWD=$(htpasswd -nb "${{ secrets.REGISTRY_USERNAME }}" "${{ secrets.REGISTRY_PASSWORD }}")
+          kubectl apply -n $NAMESPACE -f - <<EOF
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: preview-auth
+          type: Opaque
+          data:
+            users: $(echo -n "$HTPASSWD" | base64 -w 0)
+          ---
+          apiVersion: traefik.io/v1alpha1
+          kind: Middleware
+          metadata:
+            name: preview-auth
+          spec:
+            basicAuth:
+              secret: preview-auth
+          EOF
+
+      - name: Create app secrets from 1Password
+        if: steps.effective.outputs.op_env != ''
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+        run: |
+          curl -sS https://downloads.1password.com/linux/keys/1password.asc | sudo gpg --dearmor --output /usr/share/keyrings/1password-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/1password-archive-keyring.gpg] https://downloads.1password.com/linux/debian/$(dpkg --print-architecture) stable main" | sudo tee /etc/apt/sources.list.d/1password.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq 1password-cli > /dev/null
+
+          SECRET_ARGS=""
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then
+              KEY=$(echo "$line" | cut -d= -f1)
+              OP_REF=$(echo "$line" | cut -d= -f2-)
+              if [ -n "$OP_REF" ] && [[ "$OP_REF" == op://* ]]; then
+                VALUE=$(op read "$OP_REF" 2>/dev/null || echo "")
+                if [ -n "$VALUE" ]; then
+                  SECRET_ARGS="$SECRET_ARGS --from-literal=$KEY=$VALUE"
+                  echo "Resolved $KEY from 1Password"
+                else
+                  echo "WARNING: Could not resolve $KEY from $OP_REF"
+                fi
+              fi
+            fi
+          done <<< "${{ steps.effective.outputs.op_env }}"
+
+          if [ -n "$SECRET_ARGS" ]; then
+            kubectl create secret generic preview-secrets \
+              $SECRET_ARGS \
+              --namespace=$NAMESPACE \
+              --dry-run=client -o yaml | kubectl apply -f -
+            echo "Created preview-secrets with 1Password values"
+          fi
+
+      - name: Create preview database
+        if: steps.effective.outputs.needs_database == 'true'
+        run: |
+          DB_NAME="preview_${{ inputs.app-name }}_pr${{ inputs.pr-number }}"
+          DB_NAME=$(echo "$DB_NAME" | tr '-' '_')
+          DB_USER="preview_pr${{ inputs.pr-number }}"
+
+          kubectl create secret generic preview-db-credentials \
+            --from-literal=postgres-password="${{ secrets.POSTGRES_PASSWORD }}" \
+            --namespace=$NAMESPACE \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          kubectl apply -n $NAMESPACE -f - <<EOF
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: create-db
+          spec:
+            ttlSecondsAfterFinished: 120
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                - name: create-db
+                  image: postgres:16-alpine
+                  command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    export PGPASSWORD="\$POSTGRES_PASSWORD"
+                    psql -h postgresql.loomis-system.svc.cluster.local -U postgres \
+                      -c "CREATE DATABASE $DB_NAME;" 2>/dev/null || true
+                    psql -h postgresql.loomis-system.svc.cluster.local -U postgres \
+                      -c "DO \\\$\\\$ BEGIN
+                        CREATE ROLE $DB_USER LOGIN PASSWORD 'preview' CONNECTION LIMIT 5;
+                        EXCEPTION WHEN duplicate_object THEN NULL;
+                      END \\\$\\\$;" 2>/dev/null || true
+                    psql -h postgresql.loomis-system.svc.cluster.local -U postgres \
+                      -c "ALTER ROLE $DB_USER SET statement_timeout = '30s';"
+                    psql -h postgresql.loomis-system.svc.cluster.local -U postgres \
+                      -c "GRANT ALL PRIVILEGES ON DATABASE $DB_NAME TO $DB_USER;"
+                    psql -h postgresql.loomis-system.svc.cluster.local -U postgres -d $DB_NAME \
+                      -c "GRANT ALL ON SCHEMA public TO $DB_USER;"
+                    echo "Database $DB_NAME created with user $DB_USER"
+                  env:
+                  - name: POSTGRES_PASSWORD
+                    valueFrom:
+                      secretKeyRef:
+                        name: preview-db-credentials
+                        key: postgres-password
+          EOF
+
+          kubectl wait --for=condition=complete job/create-db -n $NAMESPACE --timeout=120s
+
+      - name: Deploy application
+        run: |
+          EFFECTIVE_PORT="${{ steps.effective.outputs.port }}"
+          ENV_SECTION=""
+
+          if [ "${{ steps.effective.outputs.needs_database }}" = "true" ]; then
+            DB_NAME="preview_${{ inputs.app-name }}_pr${{ inputs.pr-number }}"
+            DB_NAME=$(echo "$DB_NAME" | tr '-' '_')
+            DB_USER="preview_pr${{ inputs.pr-number }}"
+            DATABASE_URL="postgresql://$DB_USER:preview@postgresql.loomis-system.svc.cluster.local:5432/$DB_NAME"
+            ENV_SECTION="$ENV_SECTION
+                  - name: DATABASE_URL
+                    value: \"$DATABASE_URL\""
+          fi
+
+          MERGED_ENV="${{ steps.effective.outputs.env_vars }}"
+          if [ -n "$MERGED_ENV" ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                KEY=$(echo "$line" | cut -d= -f1)
+                VALUE=$(echo "$line" | cut -d= -f2-)
+                ENV_SECTION="$ENV_SECTION
+                  - name: $KEY
+                    value: \"$VALUE\""
+              fi
+            done <<< "$MERGED_ENV"
+          fi
+
+          HAS_OP_SECRETS="false"
+          if kubectl get secret preview-secrets -n $NAMESPACE >/dev/null 2>&1; then
+            HAS_OP_SECRETS="true"
+          fi
+
+          ENVFROM_SECTION=""
+          if [ "$HAS_OP_SECRETS" = "true" ]; then
+            ENVFROM_SECTION="
+                  envFrom:
+                  - secretRef:
+                      name: preview-secrets"
+          fi
+
+          EFFECTIVE_MIGRATION="${{ steps.effective.outputs.migration }}"
+          INIT_SECTION=""
+          if [ -n "$EFFECTIVE_MIGRATION" ]; then
+            DB_NAME="preview_${{ inputs.app-name }}_pr${{ inputs.pr-number }}"
+            DB_NAME=$(echo "$DB_NAME" | tr '-' '_')
+            DB_USER="preview_pr${{ inputs.pr-number }}"
+            DATABASE_URL="postgresql://$DB_USER:preview@postgresql.loomis-system.svc.cluster.local:5432/$DB_NAME"
+            INIT_SECTION="
+              initContainers:
+              - name: migrate
+                image: $IMAGE
+                command: $EFFECTIVE_MIGRATION${ENVFROM_SECTION}
+                env:
+                - name: DATABASE_URL
+                  value: \"$DATABASE_URL\"
+                - name: NODE_ENV
+                  value: \"preview\"
+                resources:
+                  requests:
+                    memory: \"128Mi\"
+                    cpu: \"100m\"
+                  limits:
+                    memory: \"512Mi\"
+                    cpu: \"500m\""
+          fi
+
+          cat <<EOF | kubectl apply -n $NAMESPACE -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: ${{ inputs.app-name }}
+            labels:
+              app: ${{ inputs.app-name }}
+              loomis.io/preview: "true"
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: ${{ inputs.app-name }}
+            template:
+              metadata:
+                labels:
+                  app: ${{ inputs.app-name }}
+              spec:
+                imagePullSecrets:
+                - name: regcred
+          ${INIT_SECTION}
+                containers:
+                - name: ${{ inputs.app-name }}
+                  image: $IMAGE
+                  imagePullPolicy: Always${ENVFROM_SECTION}
+                  ports:
+                  - containerPort: ${EFFECTIVE_PORT}
+                  env:
+                  - name: NODE_ENV
+                    value: "preview"
+                  - name: PORT
+                    value: "${EFFECTIVE_PORT}"
+          ${ENV_SECTION}
+                  resources:
+                    requests:
+                      memory: "128Mi"
+                      cpu: "100m"
+                    limits:
+                      memory: "512Mi"
+                      cpu: "500m"
+                  readinessProbe:
+                    httpGet:
+                      path: ${{ steps.effective.outputs.health_path }}
+                      port: ${EFFECTIVE_PORT}
+                    initialDelaySeconds: 10
+                    periodSeconds: 10
+                    timeoutSeconds: 5
+                    failureThreshold: 3
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: ${{ inputs.app-name }}
+          spec:
+            selector:
+              app: ${{ inputs.app-name }}
+            ports:
+            - port: 80
+              targetPort: ${EFFECTIVE_PORT}
+          ---
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: ${{ inputs.app-name }}
+            annotations:
+              kubernetes.io/ingress.class: traefik
+              traefik.ingress.kubernetes.io/router.tls: "true"
+              traefik.ingress.kubernetes.io/router.middlewares: ${NAMESPACE}-preview-auth@kubernetescrd
+          spec:
+            tls:
+            - hosts:
+              - $HOST
+            rules:
+            - host: $HOST
+              http:
+                paths:
+                - path: /
+                  pathType: Prefix
+                  backend:
+                    service:
+                      name: ${{ inputs.app-name }}
+                      port:
+                        number: 80
+          EOF
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/${{ inputs.app-name }} -n $NAMESPACE --timeout=300s
+
+      - name: Comment preview URL on PR
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PREVIEW_URL="https://$HOST"
+          BODY="## Preview Environment
+
+          **URL:** $PREVIEW_URL
+          **Namespace:** \$NAMESPACE\
+          **Auth:** Same credentials as registry.loomis.io
+
+          > This preview will be destroyed when the PR is closed or merged.
+          > Updated on: $(date -u '+%Y-%m-%d %H:%M UTC')"
+
+          EXISTING_COMMENT_ID=$(gh api repos/${{ github.repository }}/issues/${{ inputs.pr-number }}/comments \
+            --jq '.[] | select(.body | contains("Preview Environment")) | .id' 2>/dev/null | head -1)
+
+          if [ -n "$EXISTING_COMMENT_ID" ]; then
+            gh api repos/${{ github.repository }}/issues/comments/$EXISTING_COMMENT_ID \
+              -X PATCH -f body="$BODY"
+          else
+            gh api repos/${{ github.repository }}/issues/${{ inputs.pr-number }}/comments \
+              -X POST -f body="$BODY"
+          fi
+
+          echo "Preview deployed: $PREVIEW_URL"
