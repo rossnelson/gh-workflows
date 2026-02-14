@@ -1,0 +1,78 @@
+name: Destroy Preview Environment
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: 'Application name (must match deploy workflow)'
+        required: true
+        type: string
+      pr-number:
+        description: 'Pull request number'
+        required: true
+        type: string
+      needs-database:
+        description: 'Whether the app had a PostgreSQL database to clean up'
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      KUBE_CONFIG:
+        required: true
+      POSTGRES_PASSWORD:
+        required: false
+
+jobs:
+  destroy:
+    runs-on: ubuntu-latest
+    env:
+      NAMESPACE: "preview-${{ inputs.app-name }}-pr${{ inputs.pr-number }}"
+    steps:
+      - name: Configure kubectl
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+          kubectl config use-context loomis
+
+      - name: Drop preview database
+        if: inputs.needs-database
+        run: |
+          DB_NAME="preview_${{ inputs.app-name }}_pr${{ inputs.pr-number }}"
+          DB_NAME=$(echo "$DB_NAME" | tr '-' '_')
+          DB_USER="preview_pr${{ inputs.pr-number }}"
+
+          kubectl delete pod db-cleanup-pr${{ inputs.pr-number }} \
+            -n loomis-system --ignore-not-found 2>/dev/null || true
+
+          kubectl run db-cleanup-pr${{ inputs.pr-number }} \
+            --namespace=loomis-system \
+            --image=postgres:16-alpine \
+            --restart=Never \
+            --env="PGPASSWORD=${{ secrets.POSTGRES_PASSWORD }}" \
+            --command -- /bin/sh -c "
+              psql -h postgresql.loomis-system.svc.cluster.local -U postgres \
+                -c \"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DB_NAME' AND pid <> pg_backend_pid();\" 2>/dev/null || true
+              psql -h postgresql.loomis-system.svc.cluster.local -U postgres \
+                -c \"DROP DATABASE IF EXISTS $DB_NAME;\"
+              psql -h postgresql.loomis-system.svc.cluster.local -U postgres \
+                -c \"DROP ROLE IF EXISTS $DB_USER;\"
+              echo 'Database $DB_NAME and role $DB_USER dropped'
+            "
+
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded \
+            pod/db-cleanup-pr${{ inputs.pr-number }} \
+            -n loomis-system --timeout=60s 2>/dev/null || true
+
+          kubectl delete pod db-cleanup-pr${{ inputs.pr-number }} \
+            -n loomis-system --ignore-not-found
+
+      - name: Delete preview namespace
+        run: |
+          kubectl delete namespace $NAMESPACE --ignore-not-found --timeout=120s
+          echo "Preview environment $NAMESPACE destroyed"
+
+      - name: Clean up preview image from registry
+        continue-on-error: true
+        run: |
+          echo "Preview image registry.loomis.io/preview/${{ inputs.app-name }}:pr-${{ inputs.pr-number }} will be cleaned by registry's daily cleanup CronJob"
